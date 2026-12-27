@@ -1,0 +1,166 @@
+import pandas as pd
+import numpy as np
+
+def std_plate(s):
+    return (
+        s.astype(str)
+        .str.strip()
+        .str.upper()
+        .str.replace(" ", "", regex=False)
+        .str.replace("-", "", regex=False)
+    )
+
+def parse_mixed_datetime(s):
+    raw = s.astype(str).str.strip()
+    out = pd.Series(pd.NaT, index=s.index, dtype="datetime64[ns]")
+    iso_mask = raw.str.match(r"^\d{4}-\d{2}-\d{2}")
+    dmy_mask = raw.str.match(r"^\d{2}/\d{2}/\d{4}")
+    out.loc[iso_mask] = pd.to_datetime(raw.loc[iso_mask], format="%Y-%m-%d %H:%M:%S", errors="coerce")
+    out.loc[dmy_mask] = pd.to_datetime(raw.loc[dmy_mask], format="%d/%m/%Y %H:%M:%S", errors="coerce")
+    return out
+
+def std_service(s):
+    mapping = {
+        "rutin": "Rutin",
+        "pemeriksaan": "Pemeriksaan",
+        "pembaikan": "Pembaikan",
+        "baik pulih besar": "Baik Pulih Besar",
+    }
+    return (
+        s.astype(str)
+        .str.strip()
+        .str.lower()
+        .str.replace(r"\s+", " ", regex=True)
+        .map(mapping)
+    )
+
+vm = pd.read_csv("raw_vehicle_master.csv")
+gps = pd.read_csv("raw_gps_telematics_logs.csv")
+fuel = pd.read_csv("raw_fuel_card_transactions.csv")
+wk = pd.read_csv("raw_workshop_maintenance_logs.csv")
+
+vm["Vehicle_ID"] = std_plate(vm["Vehicle_ID"])
+gps["Vehicle_ID"] = std_plate(gps["Vehicle_ID"])
+fuel["Vehicle_ID"] = std_plate(fuel["Vehicle_ID"])
+wk["Vehicle_ID"] = std_plate(wk["Vehicle_ID"])
+
+gps["Timestamp"] = parse_mixed_datetime(gps["Timestamp"])
+fuel["Fuel_Transaction_DateTime"] = parse_mixed_datetime(fuel["Fuel_Transaction_DateTime"])
+wk["Service_DateTime"] = parse_mixed_datetime(wk["Service_DateTime"])
+wk["Service_History_Type"] = std_service(wk["Service_History_Type"])
+
+vm = vm.drop_duplicates(subset=["Vehicle_ID"], keep="first").reset_index(drop=True)
+gps = gps.drop_duplicates(subset=["Vehicle_ID", "Timestamp"], keep="first").reset_index(drop=True)
+fuel = fuel.drop_duplicates(subset=["Vehicle_ID", "Fuel_Transaction_DateTime"], keep="first").reset_index(drop=True)
+wk = wk.drop_duplicates(subset=["Vehicle_ID", "Service_DateTime"], keep="first").reset_index(drop=True)
+
+gps.loc[gps["Trip_Distance"] <= 0, "Trip_Distance"] = np.nan
+gps.loc[(gps["Vehicle_Speed"] < 0) | (gps["Vehicle_Speed"] > 130), "Vehicle_Speed"] = np.nan
+gps.loc[(gps["GPS_Latitude"] < 1.0) | (gps["GPS_Latitude"] > 7.5), "GPS_Latitude"] = np.nan
+gps.loc[(gps["GPS_Longitude"] < 99.0) | (gps["GPS_Longitude"] > 119.5), "GPS_Longitude"] = np.nan
+fuel.loc[fuel["Fuel_Transaction_Volume"] <= 0, "Fuel_Transaction_Volume"] = np.nan
+wk.loc[(wk["Engine_Temperature"] < 50) | (wk["Engine_Temperature"] > 140), "Engine_Temperature"] = np.nan
+wk.loc[(wk["Coolant_Level"] < 0) | (wk["Coolant_Level"] > 100), "Coolant_Level"] = np.nan
+wk.loc[(wk["Brake_Wear_Indicator"] < 0) | (wk["Brake_Wear_Indicator"] > 100), "Brake_Wear_Indicator"] = np.nan
+
+gps = gps.sort_values(["Vehicle_ID", "Timestamp"]).reset_index(drop=True)
+gps_num_cols = [
+    "Vehicle_Speed", "Engine_Speed", "Engine_Load", "Fuel_Level",
+    "GPS_Latitude", "GPS_Longitude", "Trip_Distance", "Idle_Time", "Odometer_Reading"
+]
+for col in gps_num_cols:
+    gps[col] = gps.groupby("Vehicle_ID")[col].transform(lambda x: x.fillna(x.median()))
+gps["Driver_ID"] = gps.groupby("Vehicle_ID")["Driver_ID"].transform(
+    lambda x: x.fillna(x.mode().iloc[0]) if not x.mode().empty else x
+)
+
+fuel = fuel.sort_values(["Vehicle_ID", "Fuel_Transaction_DateTime"]).reset_index(drop=True)
+fuel["Fuel_Transaction_Volume"] = fuel.groupby("Vehicle_ID")["Fuel_Transaction_Volume"].transform(
+    lambda x: x.fillna(x.median())
+)
+
+wk = wk.sort_values(["Vehicle_ID", "Service_DateTime"]).reset_index(drop=True)
+wk_num_cols = [
+    "Odometer_At_Service", "Engine_Temperature", "Coolant_Level",
+    "Tire_Pressure", "Brake_Wear_Indicator", "Reported_Issue_Count", "Accident_Count"
+]
+for col in wk_num_cols:
+    wk[col] = wk.groupby("Vehicle_ID")[col].transform(
+        lambda x: x.interpolate(method="linear").bfill().ffill()
+    )
+
+last_reset_date = {}
+last_reset_odo = {}
+time_since_list = []
+mileage_since_list = []
+
+for _, row in wk.iterrows():
+    vid = row["Vehicle_ID"]
+    dt = row["Service_DateTime"]
+    odo = row["Odometer_At_Service"]
+    stype = row["Service_History_Type"]
+    if vid not in last_reset_date:
+        last_reset_date[vid] = dt
+        last_reset_odo[vid] = odo
+        time_since_list.append(0)
+        mileage_since_list.append(0.0)
+    else:
+        days_diff = (dt - last_reset_date[vid]).days
+        km_diff = max(0.0, odo - last_reset_odo[vid])
+        time_since_list.append(days_diff)
+        mileage_since_list.append(round(km_diff, 2))
+        if stype == "Baik Pulih Besar" or km_diff >= 13500 or days_diff >= 150:
+            last_reset_date[vid] = dt
+            last_reset_odo[vid] = odo
+
+wk["Time_Since_Last_Service"] = time_since_list
+wk["Mileage_Since_Last_Service"] = mileage_since_list
+
+merged = gps.merge(vm, on="Vehicle_ID", how="left")
+merged = merged.sort_values("Timestamp")
+fuel_sorted = fuel.sort_values("Fuel_Transaction_DateTime")
+wk_sorted = wk.sort_values("Service_DateTime")
+
+merged = pd.merge_asof(
+    merged,
+    fuel_sorted[["Vehicle_ID", "Fuel_Transaction_DateTime", "Fuel_Transaction_Volume"]],
+    left_on="Timestamp",
+    right_on="Fuel_Transaction_DateTime",
+    by="Vehicle_ID",
+    direction="forward",
+    tolerance=pd.Timedelta("3h"),
+)
+
+merged = pd.merge_asof(
+    merged,
+    wk_sorted[[
+        "Vehicle_ID", "Service_DateTime", "Time_Since_Last_Service", "Mileage_Since_Last_Service",
+        "Engine_Temperature", "Coolant_Level", "Tire_Pressure", "Brake_Wear_Indicator",
+        "Reported_Issue_Count", "Accident_Count", "Service_History_Type"
+    ]],
+    left_on="Timestamp",
+    right_on="Service_DateTime",
+    by="Vehicle_ID",
+    direction="forward",
+    tolerance=pd.Timedelta("3h"),
+)
+
+merged["Fuel_Consumption_Ratio"] = (merged["Trip_Distance"] / merged["Fuel_Transaction_Volume"]).round(3)
+merged["Maintenance_Required"] = merged["Service_History_Type"].isin(["Pembaikan", "Baik Pulih Besar"]).astype(int)
+
+final_cols = [
+    "Vehicle_ID", "Timestamp", "Vehicle_Speed", "Engine_Speed", "Engine_Load",
+    "Fuel_Level", "Fuel_Transaction_DateTime", "Fuel_Transaction_Volume",
+    "Fuel_Consumption_Ratio", "GPS_Latitude", "GPS_Longitude", "Trip_Distance",
+    "Idle_Time", "Driver_ID", "Odometer_Reading", "Vehicle_Age",
+    "Time_Since_Last_Service", "Mileage_Since_Last_Service", "Engine_Temperature",
+    "Coolant_Level", "Tire_Pressure", "Brake_Wear_Indicator", "Reported_Issue_Count",
+    "Accident_Count", "Service_History_Type", "Maintenance_Required"
+]
+
+clean = merged[final_cols].sort_values(["Vehicle_ID", "Timestamp"]).reset_index(drop=True)
+clean.to_csv("paip_integrated_clean.csv", index=False)
+
+print("Shape:", clean.shape)
+print("Total nulls:", int(clean.isna().sum().sum()))
+print("Maintenance_Required counts:", clean["Maintenance_Required"].value_counts().to_dict())
